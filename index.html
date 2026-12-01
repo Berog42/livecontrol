@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LiveControl Bağlantı</title>
+<style>
+  body{margin:0;padding:16px;background:#111;color:#eee;font-family:-apple-system,system-ui,sans-serif}
+  h1{font-size:20px;margin:0 0 12px}
+  label{display:block;font-size:13px;color:#aaa;margin:12px 0 4px}
+  input{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #333;background:#1c1c1c;color:#fff;font-size:16px}
+  .row{display:flex;gap:8px;margin-top:14px}
+  button{flex:1;padding:14px;border:0;border-radius:10px;font-size:16px;font-weight:600}
+  #go{background:#2ea043;color:#fff}
+  #stop{background:#333;color:#fff}
+  #status{margin-top:14px;padding:10px;border-radius:10px;background:#1c1c1c;font-size:14px}
+  #stats{margin-top:8px;font-size:13px;color:#aaa}
+  #log{margin-top:14px;font-family:ui-monospace,Menlo,monospace;font-size:11px;white-space:pre-wrap;word-break:break-all}
+  #log div{padding:6px 0;border-bottom:1px solid #222}
+  .ok{color:#56d364}.bad{color:#ff7b72}
+</style>
+</head>
+<body>
+<h1>LiveControl bağlantı</h1>
+
+<label for="user">TikTok kullanıcı adı (@ olmadan)</label>
+<input id="user" autocapitalize="none" autocorrect="off" placeholder="kullaniciadi">
+
+<label for="key">EulerStream API anahtarı</label>
+<input id="key" type="password" autocapitalize="none" autocorrect="off" placeholder="Anahtarını buraya yapıştır">
+
+<div class="row">
+  <button id="go">Bağlan</button>
+  <button id="stop">Durdur</button>
+</div>
+
+<div id="status">Bağlı değil</div>
+<div id="stats">Alınan: 0 · Sunucuya gönderilen: 0 · Hata: 0</div>
+<div id="log"></div>
+
+<script>
+const SUPA_URL = "https://usjkeoubofehrmchqdxl.supabase.co";
+const SUPA_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InVzamtlb3Vib2ZlaHJtY2hxZHhsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxMzUwMjcsImV4cCI6MjExMTcxMTAyN30.EyjkN9Ecdj0IEqtO95YRsA7MjjKTjErjaOcszOQk9Kg";
+
+const $ = (id) => document.getElementById(id);
+let ws = null, running = false, retryTimer = null;
+let got = 0, sent = 0, failed = 0;
+
+try {
+  $("user").value = localStorage.getItem("lc_user") || "";
+  $("key").value = localStorage.getItem("lc_key") || "";
+} catch (e) {}
+
+function setStatus(t, cls) {
+  const s = $("status");
+  s.textContent = t;
+  s.className = cls || "";
+}
+function updStats() {
+  $("stats").textContent = "Alınan: " + got + " · Sunucuya gönderilen: " + sent + " · Hata: " + failed;
+}
+function addLog(text, cls) {
+  const d = document.createElement("div");
+  if (cls) d.className = cls;
+  d.textContent = text;
+  const log = $("log");
+  log.prepend(d);
+  while (log.children.length > 30) log.removeChild(log.lastChild);
+}
+
+function detectType(msg) {
+  const raw = msg.type ?? msg.event ?? msg.eventType ?? msg.name ?? msg.method ?? "";
+  const t = String(raw).toLowerCase();
+  if (t.includes("gift")) return "gift";
+  if (t.includes("chat") || t.includes("comment")) return "comment";
+  if (t.includes("follow")) return "follow";
+  if (t.includes("share")) return "share";
+  if (t.includes("like")) return "like";
+  if (t.includes("member") || t.includes("join")) return "join";
+  return null;
+}
+
+async function forward(msg, type) {
+  const d = msg.data ?? msg;
+  const userName = d?.user?.uniqueId ?? msg.user?.uniqueId ?? null;
+  try {
+    const r = await fetch(SUPA_URL + "/functions/v1/events", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + SUPA_KEY,
+        "apikey": SUPA_KEY
+      },
+      body: JSON.stringify({ type: type, user_name: userName, payload: msg })
+    });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    sent++;
+    addLog("Gönderildi: " + type + (userName ? " (" + userName + ")" : ""), "ok");
+  } catch (e) {
+    failed++;
+    addLog("Gönderilemedi: " + type + " - " + e.message, "bad");
+  }
+  updStats();
+}
+
+function handle(ev) {
+  let data;
+  try { data = JSON.parse(ev.data); } catch (e) {
+    addLog("JSON değil: " + String(ev.data).slice(0, 120));
+    return;
+  }
+  const list = Array.isArray(data.messages) ? data.messages : [data];
+  list.forEach((msg) => {
+    got++;
+    const type = detectType(msg);
+    if (type) {
+      forward(msg, type);
+    } else {
+      addLog("Tanınmadı: " + JSON.stringify(msg).slice(0, 300));
+    }
+  });
+  updStats();
+}
+
+function connect() {
+  const user = $("user").value.trim().replace(/^@/, "");
+  const key = $("key").value.trim();
+  if (!user || !key) { setStatus("Kullanıcı adı ve API anahtarı gerekli", "bad"); return; }
+  try { localStorage.setItem("lc_user", user); localStorage.setItem("lc_key", key); } catch (e) {}
+  running = true;
+  setStatus("Bağlanıyor...");
+  const url = "wss://ws.eulerstream.com?uniqueId=" + encodeURIComponent(user) + "&apiKey=" + encodeURIComponent(key);
+  ws = new WebSocket(url);
+  ws.onopen = () => setStatus("Bağlandı: @" + user, "ok");
+  ws.onmessage = handle;
+  ws.onerror = () => setStatus("Bağlantı hatası", "bad");
+  ws.onclose = (e) => {
+    setStatus("Bağlantı kapandı (kod " + e.code + ")" + (running ? ", yeniden deneniyor..." : ""), "bad");
+    if (running) retryTimer = setTimeout(connect, 4000);
+  };
+}
+
+function stop() {
+  running = false;
+  clearTimeout(retryTimer);
+  if (ws) ws.close();
+  setStatus("Durduruldu");
+}
+
+$("go").onclick = () => { if (ws) { running = false; ws.close(); } connect(); };
+$("stop").onclick = stop;
+</script>
+</body>
+</html>
